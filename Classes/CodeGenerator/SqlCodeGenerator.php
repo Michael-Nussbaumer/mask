@@ -18,6 +18,7 @@ declare(strict_types=1);
 namespace MASK\Mask\CodeGenerator;
 
 use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use MASK\Mask\Enumeration\FieldType;
 use MASK\Mask\Loader\LoaderInterface;
 use MASK\Mask\Utility\AffixUtility;
@@ -25,6 +26,7 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Event\AlterTableDefinitionStatementsEvent;
 use TYPO3\CMS\Core\Database\Schema\SchemaMigrator;
 use TYPO3\CMS\Core\Database\Schema\SqlReader;
+use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 /**
@@ -49,6 +51,16 @@ class SqlCodeGenerator
      */
     public function updateDatabase(): array
     {
+        // Since TYPO3 v13, DefaultTcaSchema and SchemaMigrator read TCA from TcaSchemaFactory, which is built once
+        // during bootstrap. The inline TCA Mask has just set in $GLOBALS['TCA'] is unknown there, so new inline
+        // tables would be created without uid, pid and the other ctrl columns. Sync the schema (in-memory only).
+        GeneralUtility::makeInstance(TcaSchemaFactory::class)->rebuild($GLOBALS['TCA']);
+
+        $repairResult = $this->repairMissingPrimaryKeys();
+        if ($repairResult !== []) {
+            return $repairResult;
+        }
+
         $sqlReader = GeneralUtility::makeInstance(SqlReader::class);
         $sqlStatements = $sqlReader->getCreateTableStatementArray($sqlReader->getTablesDefinitionString());
 
@@ -66,13 +78,61 @@ class SqlCodeGenerator
                     $connection->executeStatement($statement);
                 } catch (Exception $exception) {
                     return [
-                        'error' => $exception->getPrevious()->getMessage(),
+                        'error' => $exception->getPrevious()?->getMessage() ?? $exception->getMessage(),
                     ];
                 }
             }
         }
 
         return ['success' => 'Database was successfully updated.'];
+    }
+
+    /**
+     * Repairs Mask inline tables which were created without uid (see updateDatabase()).
+     * The database compare cannot fix them itself: it splits "ADD uid ... AUTO_INCREMENT" and "ADD PRIMARY KEY (uid)"
+     * into two statements, and MySQL/MariaDB reject an auto_increment column which is not a key at the same time.
+     *
+     * @return array{error?: string}
+     */
+    protected function repairMissingPrimaryKeys(): array
+    {
+        $connectionPool = GeneralUtility::makeInstance(ConnectionPool::class);
+        foreach ($this->loader->load() as $tableDefinition) {
+            $table = $tableDefinition->table;
+            if (!AffixUtility::hasMaskPrefix($table)) {
+                continue;
+            }
+            $connection = $connectionPool->getConnectionForTable($table);
+            if (!$connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+                continue;
+            }
+            $schemaManager = $connection->createSchemaManager();
+            if (!$schemaManager->tablesExist([$table])) {
+                continue;
+            }
+            $tableSchema = $schemaManager->introspectTableByUnquotedName($table);
+            if ($tableSchema->hasColumn('uid') || $tableSchema->getPrimaryKeyConstraint() !== null) {
+                continue;
+            }
+            foreach ($tableSchema->getColumns() as $column) {
+                if ($column->getAutoincrement()) {
+                    continue 2;
+                }
+            }
+            try {
+                $connection->executeStatement(
+                    'ALTER TABLE ' . $connection->quoteIdentifier($table)
+                    . ' ADD ' . $connection->quoteIdentifier('uid') . ' INT UNSIGNED AUTO_INCREMENT NOT NULL FIRST,'
+                    . ' ADD PRIMARY KEY (' . $connection->quoteIdentifier('uid') . ')'
+                );
+            } catch (Exception $exception) {
+                return [
+                    'error' => $exception->getPrevious()?->getMessage() ?? $exception->getMessage(),
+                ];
+            }
+        }
+
+        return [];
     }
 
     /**
