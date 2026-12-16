@@ -497,6 +497,15 @@ class TcaCodeGenerator
             $tcaConfig['softref'] = 'typolink_tag,email[subst],url';
         }
 
+        // TYPO3 expects booleans here. Mask stores checkbox values as 0/1, and TYPO3 14's
+        // DateTimeFieldType::isNullable() returns the raw value for native date fields,
+        // which throws a TypeError on save.
+        foreach (['nullable', 'required'] as $boolOption) {
+            if (isset($tcaConfig[$boolOption]) && !is_bool($tcaConfig[$boolOption])) {
+                $tcaConfig[$boolOption] = (bool)$tcaConfig[$boolOption];
+            }
+        }
+
         return $tcaConfig;
     }
 
